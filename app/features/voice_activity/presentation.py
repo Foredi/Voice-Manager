@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import discord
+from PIL import Image, ImageDraw, ImageFont
 
 from app.core.config import VOICE_TIMEZONE
 
@@ -48,9 +49,14 @@ def build_voice_activity_embed(
     room_lines = []
     current_channel_id = member.voice.channel.id if member.voice and member.voice.channel else None
     current_room_seen = False
-    for item in rooms[:5]:
+    visible_rooms = []
+    for item in rooms:
         channel = member.guild.get_channel(item["channel_id"])
-        name = channel.mention if channel else f"Room đã xóa (`{item['channel_id']}`)"
+        # Old voice sessions can outlive their channel. Don't expose deleted rooms.
+        if channel is None:
+            continue
+        visible_rooms.append((channel, item))
+    for channel, item in visible_rooms[:5]:
         is_current = item["channel_id"] == current_channel_id
         current_room_seen = current_room_seen or is_current
         marker = "🔊 " if is_current else ""
@@ -127,5 +133,98 @@ def render_voice_chart(hourly: list[int], session_counts: list[int]) -> io.Bytes
     output = io.BytesIO()
     figure.savefig(output, format="png", dpi=160, facecolor=figure.get_facecolor(), bbox_inches="tight")
     plt.close(figure)
+    output.seek(0)
+    return output
+
+
+def render_voice_dashboard(member: discord.Member, periods: dict[int, int], rooms: list[dict],
+                           hourly: list[int], session_counts: list[int], total_seconds: int,
+                           companions: list[dict],
+                           avatar_bytes: bytes | None = None) -> io.BytesIO:
+    """Render a compact profile dashboard image in the style of the supplied reference."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import FancyBboxPatch
+    import numpy as np
+
+    bg, panel, inner, fg, muted = "#1f2225", "#303338", "#202326", "#e1e3e5", "#aeb2b7"
+    fig = plt.figure(figsize=(12.8, 8.2), facecolor=bg)
+    fig.text(.13, .91, member.display_name[:22], color=fg, fontsize=23, weight="bold")
+    fig.text(.13, .865, f"{member.name}  ·  Voice profile", color=muted, fontsize=13)
+    avatar_ax = fig.add_axes([.035, .855, .075, .11])
+    avatar_ax.set_axis_off()
+    if avatar_bytes:
+        avatar_ax.imshow(plt.imread(io.BytesIO(avatar_bytes)))
+    created = member.created_at.strftime("%b %d, %Y").replace(" 0", " ")
+    joined = member.joined_at.strftime("%b %d, %Y").replace(" 0", " ") if member.joined_at else "Unknown"
+    fig.text(.64, .91, f"ACCOUNT CREATED\n{created}", color=fg, fontsize=11, linespacing=1.8,
+             bbox=dict(boxstyle="round,pad=.7", facecolor=panel, edgecolor="none"))
+    fig.text(.82, .91, f"JOINED SERVER\n{joined}", color=fg, fontsize=11, linespacing=1.8,
+             bbox=dict(boxstyle="round,pad=.7", facecolor=panel, edgecolor="none"))
+
+    def card(x, y, w, h, title):
+        ax = fig.add_axes([x, y, w, h]); ax.set_axis_off()
+        ax.add_patch(FancyBboxPatch((0, 0), 1, 1, boxstyle="round,pad=.02,rounding_size=.04",
+                                    transform=ax.transAxes, facecolor=panel, edgecolor="none"))
+        ax.text(.04, .85, title, transform=ax.transAxes, color=fg, fontsize=15, weight="bold", va="center")
+        return ax
+
+    summary = card(.03, .59, .94, .22, "VOICE ACTIVITY")
+    for idx, days in enumerate((1, 7, 30)):
+        seconds = periods.get(days, 0) if days != 30 else sum(hourly)
+        x = .05 + idx * .31
+        summary.add_patch(FancyBboxPatch((x, .18), .28, .42, boxstyle="round,pad=.015,rounding_size=.04",
+                                         transform=summary.transAxes, facecolor=inner, edgecolor="none"))
+        summary.text(x + .025, .39, f"{days}d", transform=summary.transAxes, color=fg, fontsize=15, weight="bold", va="center")
+        summary.text(x + .105, .39, f"{seconds / 3600:.2f} hours", transform=summary.transAxes, color=muted, fontsize=13, va="center")
+    summary.text(.74, .08, f"Lifetime total  {format_duration(total_seconds)}", transform=summary.transAxes,
+                 color=muted, fontsize=10, ha="right")
+
+    top = card(.03, .36, .45, .19, "TOP VOICE CHANNELS · 30 DAYS")
+    live_channel = member.voice.channel if member.voice else None
+    valid_rooms = [(member.guild.get_channel(r["channel_id"]), r) for r in rooms]
+    valid_rooms = [(c, r) for c, r in valid_rooms if c is not None]
+    if live_channel and all(c.id != live_channel.id for c, _ in valid_rooms):
+        valid_rooms.insert(0, (live_channel, {"total_seconds": 0}))
+    for i, (channel, data) in enumerate(valid_rooms[:2]):
+        y = .48 - i * .38
+        top.add_patch(FancyBboxPatch((.04, y - .16), .92, .30, boxstyle="round,pad=.01,rounding_size=.04",
+                                     transform=top.transAxes, facecolor=inner, edgecolor="none"))
+        top.text(.09, y, channel.name[:23], transform=top.transAxes, color=fg, fontsize=12, va="center")
+        top.text(.92, y, format_duration(data["total_seconds"]), transform=top.transAxes, color=muted,
+                 fontsize=12, ha="right", va="center")
+    if not valid_rooms:
+        top.text(.07, .42, "No voice channel data", transform=top.transAxes, color=muted, fontsize=12)
+
+    friends = card(.51, .36, .46, .19, "VOICE COMPANIONS · ALL TIME")
+    if companions:
+        for i, item in enumerate(companions[:3]):
+            other = member.guild.get_member(int(item["user_id"]))
+            name = other.display_name if other else (item.get("member_name") or "Former member")
+            y = .54 - i * .27
+            friends.text(.06, y, f"{i + 1}.  {name[:23]}", transform=friends.transAxes,
+                         color=fg, fontsize=11, va="center")
+            friends.text(.94, y, format_duration(int(item["total_seconds"])), transform=friends.transAxes,
+                         color=muted, fontsize=11, ha="right", va="center")
+    else:
+        friends.text(.06, .42, "No companion data", transform=friends.transAxes, color=muted, fontsize=12)
+
+    chart_panel = card(.03, .055, .94, .28, "VOICE ACTIVITY BY HOUR")
+    ax = fig.add_axes([.075, .095, .85, .15], facecolor=panel)
+    hours = np.arange(24)
+    smooth = np.linspace(0, 23, 200)
+    values = np.asarray(hourly, dtype=float) / 60
+    starts = np.asarray(session_counts, dtype=float)
+    voice = np.interp(smooth, hours, values); visits = np.interp(smooth, hours, starts)
+    voice = voice / max(float(voice.max()), 1e-9)
+    visits = visits / max(float(visits.max()), 1e-9)
+    ax.plot(smooth, visits, color="#39b85a", lw=2.5)
+    ax.plot(smooth, voice, color="#df4f91", lw=2.5)
+    ax.set_xlim(0, 23); ax.set_ylim(0, 1.08); ax.set_xticks([]); ax.set_yticks([])
+    for spine in ax.spines.values(): spine.set_visible(False)
+    fig.text(.04, .025, f"Server lookback: Last 30 days  ·  Timezone: {getattr(VOICE_TIMEZONE, 'key', 'UTC')}",
+             color=muted, fontsize=10)
+    output = io.BytesIO(); fig.savefig(output, format="png", dpi=140, facecolor=bg); plt.close(fig)
     output.seek(0)
     return output

@@ -7,7 +7,7 @@ import discord
 from discord.ext import commands
 
 from app.core.discord_utils import report_error
-from app.features.voice_activity.presentation import build_voice_activity_embed, render_voice_chart
+from app.features.voice_activity.presentation import render_voice_dashboard
 
 async def voice_time_prefix(ctx: commands.Context, member: Optional[discord.Member] = None):
     """Show accumulated voice activity and recent 1/7/14 day totals."""
@@ -25,15 +25,14 @@ async def voice_time_prefix(ctx: commands.Context, member: Optional[discord.Memb
         await ctx.reply("Không đọc được thời gian voice. Hãy chạy SQL trong `supabase_schema.sql` rồi thử lại.", mention_author=False)
         return
 
-    embed = build_voice_activity_embed(
-        target,
-        total,
-        periods,
-        rooms,
-        ctx.bot.get_live_voice_seconds(ctx.guild.id, target.id),
-        companions,
+    chart_image = await asyncio.to_thread(
+        render_voice_dashboard, target, periods, rooms, hourly, session_counts, total, companions,
+        await target.display_avatar.read(),
     )
-    chart_image = await asyncio.to_thread(render_voice_chart, hourly, session_counts)
+    embed = discord.Embed(
+        title=f"Voice Activity · {target.display_name}",
+        color=discord.Color.from_rgb(47, 49, 54),
+    )
     embed.set_image(url="attachment://voice_activity.png")
     chart_file = discord.File(chart_image, filename="voice_activity.png")
     await ctx.reply(
