@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import discord
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -28,6 +29,13 @@ def add_interval_to_hourly(hourly: list[int], started: float, ended: float) -> N
 
 
 def _font(size: int, bold: bool = False):
+    bundled = Path(__file__).resolve().parents[2] / "assets" / "fonts"
+    bundled_font = bundled / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")
+    try:
+        return ImageFont.truetype(str(bundled_font), size)
+    except OSError:
+        pass
+
     names = (
         ["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Arial Bold.ttf", "Arial.ttf", "Helvetica.ttc"]
         if bold else
@@ -163,47 +171,17 @@ def render_voice_dashboard(member: discord.Member, periods: dict[int, int], room
     for grid in range(1, 4):
         gy = chart_top + chart_height - int(chart_height * grid / 4)
         draw.line((chart_left, gy, chart_left + chart_width, gy), fill="#49366c", width=1)
-    for hour in range(0, 24, 2):
-        gx = int(chart_left + chart_width * hour / 23)
-        draw.line((gx, chart_top, gx, chart_top + chart_height), fill="#49366c", width=1)
-        label(gx, 922, f"{hour:02}:00", _font(16), muted, "mm")
-
-    def smooth_series(values: list[float], steps: int = 240) -> list[tuple[int, int]]:
-        source = [float(v) for v in values[:24]]
-        source += [0.0] * (24 - len(source))
-        peak_value = max(source, default=0.0)
-        normalized = [v / peak_value if peak_value else 0.0 for v in source]
-        # Catmull-Rom interpolation gives the rounded curve while preserving hourly samples.
-        points: list[tuple[int, int]] = []
-        for step in range(steps + 1):
-            position = step / steps * 23
-            index = min(22, int(position))
-            t = position - index
-            p0 = normalized[max(0, index - 1)]
-            p1 = normalized[index]
-            p2 = normalized[index + 1]
-            p3 = normalized[min(23, index + 2)]
-            value = 0.5 * ((2 * p1) + (-p0 + p2) * t +
-                           (2*p0 - 5*p1 + 4*p2 - p3) * t*t +
-                           (-p0 + 3*p1 - 3*p2 + p3) * t*t*t)
-            x = int(chart_left + chart_width * position / 23)
-            y = int(chart_top + chart_height - max(0.0, min(1.0, value)) * (chart_height - 5))
-            points.append((x, y))
-        return points
-
-    voice_points = smooth_series(hourly)
-    visit_points = smooth_series(session_counts)
-    draw.polygon(voice_points + [(chart_left + chart_width, chart_top + chart_height),
-                                 (chart_left, chart_top + chart_height)], fill="#462044")
-    draw.polygon(visit_points + [(chart_left + chart_width, chart_top + chart_height),
-                                 (chart_left, chart_top + chart_height)], fill="#163b47")
-    draw.line(voice_points, fill=pink, width=6, joint="curve")
-    draw.line(visit_points, fill=green, width=6, joint="curve")
-    # Legend
-    draw.line((1230, 752, 1275, 752), fill=pink, width=6)
-    label(1288, 752, "Voice · phút", _font(16), text, "lm")
-    draw.line((1400, 752, 1445, 752), fill=green, width=6)
-    label(1458, 752, "Lượt vào", _font(16), text, "lm")
+    peak = max(hourly, default=0)
+    slot = chart_width / 24
+    colors = [purple if h < 8 else blue if h < 16 else cyan for h in range(24)]
+    for hour, seconds in enumerate(hourly[:24]):
+        bar_h = int((seconds / peak) * chart_height) if peak else 0
+        x0 = int(chart_left + hour * slot + 10)
+        x1 = int(chart_left + (hour + 1) * slot - 10)
+        if bar_h:
+            rounded((x0, chart_top + chart_height - bar_h, x1, chart_top + chart_height), 8, colors[hour])
+        if hour % 2 == 0:
+            label((x0 + x1) // 2, 922, f"{hour:02}:00", _font(13), muted, "mm")
 
     timezone_name = getattr(VOICE_TIMEZONE, "key", "UTC")
     label(38, 970, f"Server lookback: Last 30 days  ·  Timezone: {timezone_name}", _font(14), muted)
