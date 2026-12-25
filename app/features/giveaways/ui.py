@@ -118,9 +118,11 @@ class GiveawayView(discord.ui.View):
                 return
             if result == "already_joined":
                 message = "Bạn đã tham gia Giveaway này rồi. Nếu muốn, bạn có thể rời Giveaway bằng nút bên dưới."
+                leave_view = LeaveGiveawayView(self.giveaway_id)
             else:
-                message = "✅ Bạn đã tham gia Giveaway! Nếu đổi ý, bạn có thể rời bằng nút bên dưới."
-            await interaction.followup.send(message, view=LeaveGiveawayView(self.giveaway_id), ephemeral=True)
+                message = "✅ Bạn đã tham gia Giveaway!"
+                leave_view = None
+            await interaction.followup.send(message, view=leave_view, ephemeral=True)
             asyncio.create_task(interaction.client.refresh_active_giveaway_message(self.giveaway_id))
         except Exception:
             await interaction.followup.send("Không thể ghi nhận lượt tham gia. Hãy thử lại sau.", ephemeral=True)
