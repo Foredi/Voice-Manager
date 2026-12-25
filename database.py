@@ -283,9 +283,18 @@ class Database:
     def list_active_giveaways(self) -> list[dict]:
         return getattr(self.client.table("giveaways").select("*").eq("status", "active").execute(), "data", None) or []
 
-    def join_giveaway(self, giveaway_id: str, user_id: int, display_name: str) -> bool:
+    def join_giveaway(self, giveaway_id: str, user_id: int, display_name: str) -> str:
         result = self.client.rpc("join_giveaway", {"p_giveaway_id": giveaway_id, "p_user_id": user_id,
                                                    "p_display_name": display_name}).execute()
+        data = getattr(result, "data", "closed")
+        if isinstance(data, list):
+            data = data[0] if data else "closed"
+        if isinstance(data, dict):
+            data = next(iter(data.values()), "closed")
+        return str(data)
+
+    def leave_giveaway(self, giveaway_id: str, user_id: int) -> bool:
+        result = self.client.rpc("leave_giveaway", {"p_giveaway_id": giveaway_id, "p_user_id": user_id}).execute()
         data = getattr(result, "data", False)
         if isinstance(data, list):
             data = data[0] if data else False

@@ -54,6 +54,7 @@ class PermanentVoiceMaster(AutoMessageManager, commands.Bot):
         self._poll_message_locks: dict[str, asyncio.Lock] = {}
         self._giveaway_expiry_task: Optional[asyncio.Task] = None
         self._giveaway_views_registered: set[str] = set()
+        self._giveaway_message_locks: dict[str, asyncio.Lock] = {}
 
     async def create_giveaway(self, giveaway):
         await asyncio.to_thread(self.db.create_giveaway, giveaway)
@@ -65,10 +66,29 @@ class PermanentVoiceMaster(AutoMessageManager, commands.Bot):
         return await asyncio.to_thread(self.db.list_giveaway_entrants, giveaway_id)
 
     async def join_giveaway(self, giveaway_id, user_id, display_name):
-        giveaway = await self.get_giveaway(giveaway_id)
-        if not giveaway or giveaway["status"] != "active" or datetime.fromisoformat(giveaway["ends_at"].replace("Z", "+00:00")) <= datetime.now(timezone.utc):
-            return None
         return await asyncio.to_thread(self.db.join_giveaway, giveaway_id, user_id, display_name)
+
+    async def leave_giveaway(self, giveaway_id, user_id):
+        return await asyncio.to_thread(self.db.leave_giveaway, giveaway_id, user_id)
+
+    async def refresh_active_giveaway_message(self, giveaway_id):
+        lock = self._giveaway_message_locks.setdefault(str(giveaway_id), asyncio.Lock())
+        async with lock:
+            giveaway = await self.get_giveaway(giveaway_id)
+            if not giveaway or giveaway.get("status") != "active" or not giveaway.get("message_id"):
+                return
+            channel = self.get_channel(int(giveaway["channel_id"]))
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(int(giveaway["channel_id"]))
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    return
+            try:
+                message = await channel.fetch_message(int(giveaway["message_id"]))
+                entrants = await self.list_giveaway_entrants(giveaway_id)
+                await message.edit(embed=giveaway_embed(giveaway, entrants), view=GiveawayView(str(giveaway_id)))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return
 
     async def set_giveaway_message(self, giveaway_id, message_id):
         await asyncio.to_thread(self.db.set_giveaway_message, giveaway_id, message_id)

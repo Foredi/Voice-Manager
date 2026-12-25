@@ -138,8 +138,9 @@ create table if not exists public.giveaway_entries (
 );
 create index if not exists idx_giveaway_entries_order on public.giveaway_entries(giveaway_id, created_at);
 
-create or replace function public.join_giveaway(p_giveaway_id uuid, p_user_id bigint, p_display_name text)
-returns boolean
+drop function if exists public.join_giveaway(uuid, bigint, text);
+create function public.join_giveaway(p_giveaway_id uuid, p_user_id bigint, p_display_name text)
+returns text
 language plpgsql
 security definer
 set search_path = public
@@ -150,17 +151,39 @@ declare
 begin
     select * into giveaway_row from public.giveaways where id = p_giveaway_id for update;
     if not found or giveaway_row.status <> 'active' or giveaway_row.ends_at <= now() then
-        return false;
+        return 'closed';
     end if;
     insert into public.giveaway_entries(giveaway_id, user_id, display_name)
     values (p_giveaway_id, p_user_id, p_display_name)
     on conflict (giveaway_id, user_id) do nothing;
     get diagnostics inserted_count = row_count;
-    return inserted_count > 0;
+    return case when inserted_count > 0 then 'joined' else 'already_joined' end;
 end;
 $$;
 revoke all on function public.join_giveaway(uuid, bigint, text) from public;
 grant execute on function public.join_giveaway(uuid, bigint, text) to service_role;
+
+create or replace function public.leave_giveaway(p_giveaway_id uuid, p_user_id bigint)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    giveaway_row public.giveaways%rowtype;
+    deleted_count integer;
+begin
+    select * into giveaway_row from public.giveaways where id = p_giveaway_id for update;
+    if not found or giveaway_row.status <> 'active' or giveaway_row.ends_at <= now() then
+        return false;
+    end if;
+    delete from public.giveaway_entries where giveaway_id = p_giveaway_id and user_id = p_user_id;
+    get diagnostics deleted_count = row_count;
+    return deleted_count > 0;
+end;
+$$;
+revoke all on function public.leave_giveaway(uuid, bigint) from public;
+grant execute on function public.leave_giveaway(uuid, bigint) to service_role;
 
 -- A vote replacement is one transaction and validates poll state and option ownership.
 create or replace function public.cast_poll_vote(

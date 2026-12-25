@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 
 import discord
@@ -109,15 +110,44 @@ class GiveawayView(discord.ui.View):
         if interaction.guild is None:
             await interaction.response.send_message("Chỉ có thể tham gia trong server.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             result = await interaction.client.join_giveaway(self.giveaway_id, interaction.user.id, interaction.user.display_name)
-            giveaway = await interaction.client.get_giveaway(self.giveaway_id)
-            if result is None or not giveaway or giveaway["status"] != "active":
-                await interaction.response.send_message("Giveaway này đã kết thúc.", ephemeral=True)
+            if result == "closed":
+                await interaction.followup.send("Giveaway này đã kết thúc.", ephemeral=True)
                 return
-            entrants = await interaction.client.list_giveaway_entrants(self.giveaway_id)
-            await interaction.message.edit(embed=giveaway_embed(giveaway, entrants), view=self)
-            await interaction.response.send_message("✅ Bạn đã tham gia!" if result else "Bạn đã có tên trong danh sách tham gia (hoặc giveaway vừa đóng).", ephemeral=True)
+            if result == "already_joined":
+                message = "Bạn đã tham gia Giveaway này rồi. Nếu muốn, bạn có thể rời Giveaway bằng nút bên dưới."
+            else:
+                message = "✅ Bạn đã tham gia Giveaway! Nếu đổi ý, bạn có thể rời bằng nút bên dưới."
+            await interaction.followup.send(message, view=LeaveGiveawayView(self.giveaway_id), ephemeral=True)
+            asyncio.create_task(interaction.client.refresh_active_giveaway_message(self.giveaway_id))
         except Exception:
-            await interaction.response.send_message("Không thể ghi nhận lượt tham gia. Hãy thử lại sau.", ephemeral=True)
+            await interaction.followup.send("Không thể ghi nhận lượt tham gia. Hãy thử lại sau.", ephemeral=True)
+
+
+class LeaveGiveawayView(discord.ui.View):
+    def __init__(self, giveaway_id: str):
+        super().__init__(timeout=900)
+        self.giveaway_id = giveaway_id
+
+    @discord.ui.button(label="↩️ Rời Giveaway", style=discord.ButtonStyle.danger)
+    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            removed = await interaction.client.leave_giveaway(self.giveaway_id, interaction.user.id)
+            if removed:
+                await interaction.followup.send("Bạn đã rời Giveaway.", ephemeral=True)
+                asyncio.create_task(interaction.client.refresh_active_giveaway_message(self.giveaway_id))
+            else:
+                await interaction.followup.send("Bạn chưa tham gia hoặc Giveaway đã kết thúc.", ephemeral=True)
+            self.stop()
+            for child in self.children:
+                child.disabled = True
+            try:
+                await interaction.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+        except Exception:
+            await interaction.followup.send("Không thể rời Giveaway lúc này. Hãy thử lại sau.", ephemeral=True)
 
