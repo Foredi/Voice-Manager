@@ -103,10 +103,30 @@ class DesignImagesModal(discord.ui.Modal, title="🖼️ Chỉnh hình ảnh"):
 
 
 class EmbedDesignView(discord.ui.View):
-    def __init__(self, owner_id: int, data: dict | None = None):
+    def __init__(self, owner_id: int, data: dict | None = None, templates: list[dict] | None = None):
         super().__init__(timeout=900)
         self.owner_id = owner_id
         self.data = {**default_design(), **(data or {})}
+        self.templates = templates or []
+        self.template_id = None
+        if self.templates:
+            select = discord.ui.Select(
+                placeholder="Chọn mẫu để chỉnh sửa hoặc lưu đè",
+                options=[discord.SelectOption(label=row["name"][:100], value=str(row["id"]))
+                         for row in self.templates[:25]], row=2,
+            )
+            select.callback = self.select_template
+            self.add_item(select)
+
+    async def select_template(self, interaction: discord.Interaction):
+        selected_id = interaction.data["values"][0]
+        template = next((row for row in self.templates if str(row["id"]) == selected_id), None)
+        if template:
+            self.template_id = str(template["id"])
+            for key in ("embed_title", "description", "embed_color", "thumbnail_url", "image_url",
+                        "author_name", "author_icon_url", "footer_text", "footer_icon_url"):
+                self.data[key] = template.get(key)
+        await interaction.response.edit_message(embed=build_design_embed(self.data), view=self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
@@ -139,14 +159,17 @@ class EmbedDesignView(discord.ui.View):
         if interaction.guild_id is None:
             await interaction.response.send_message("Chỉ lưu mẫu trong server được.", ephemeral=True)
             return
-        await interaction.response.send_modal(SaveDesignModal(self.data))
+        selected = next((row for row in self.templates if str(row["id"]) == self.template_id), None)
+        await interaction.response.send_modal(SaveDesignModal(self.data, self.template_id,
+                                                               selected.get("name") if selected else None))
 
 
 class SaveDesignModal(discord.ui.Modal, title="💾 Lưu mẫu embed"):
     name = discord.ui.TextInput(label="Tên mẫu", max_length=60, required=True)
 
-    def __init__(self, data: dict):
-        super().__init__(); self.data = data
+    def __init__(self, data: dict, template_id: str | None = None, template_name: str | None = None):
+        super().__init__(); self.data = data; self.template_id = template_id
+        self.name.default = template_name or ""
 
     async def on_submit(self, interaction: discord.Interaction):
         payload = {key: self.data.get(key) for key in (
@@ -156,7 +179,19 @@ class SaveDesignModal(discord.ui.Modal, title="💾 Lưu mẫu embed"):
                         "name": str(self.name).strip()})
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            await interaction.client.save_poll_template(payload)
-            await interaction.followup.send(f"Đã lưu mẫu **{payload['name']}**. Dùng `/embed templates` để xem các mẫu.", ephemeral=True)
+            templates = await interaction.client.list_poll_templates(interaction.guild_id)
+            existing = next((row for row in templates if str(row["id"]) == self.template_id), None) if self.template_id else None
+            if existing is None:
+                existing = next((row for row in templates if row["name"].casefold() == payload["name"].casefold()), None)
+            if existing:
+                is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.manage_guild
+                if int(existing["owner_id"]) != interaction.user.id and not is_admin:
+                    await interaction.followup.send("Bạn chỉ có thể lưu đè mẫu do mình tạo (hoặc cần quyền quản lý server).", ephemeral=True)
+                    return
+                await interaction.client.update_poll_template(interaction.guild_id, existing["id"], payload)
+                await interaction.followup.send(f"Đã cập nhật đè mẫu **{payload['name']}**.", ephemeral=True)
+            else:
+                await interaction.client.save_poll_template(payload)
+                await interaction.followup.send(f"Đã lưu mẫu mới **{payload['name']}**. Dùng `/embed templates` để xem các mẫu.", ephemeral=True)
         except Exception:
             await interaction.followup.send("Không lưu được mẫu. Có thể tên mẫu đã tồn tại hoặc migration chưa chạy.", ephemeral=True)

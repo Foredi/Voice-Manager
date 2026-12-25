@@ -268,6 +268,12 @@ class Database:
         rows = getattr(response, "data", None) or []
         return rows[0] if rows else template
 
+    def update_poll_template(self, guild_id: int, template_id: str, template: dict) -> None:
+        payload = {key: value for key, value in template.items()
+                   if key in {"name", "embed_title", "description", "embed_color", "thumbnail_url", "image_url",
+                              "author_name", "author_icon_url", "footer_text", "footer_icon_url"}}
+        self.client.table("poll_embed_templates").update(payload).eq("guild_id", guild_id).eq("id", template_id).execute()
+
     def delete_poll_template(self, guild_id: int, template_id: str) -> None:
         self.client.table("poll_embed_templates").delete().eq("guild_id", guild_id).eq("id", template_id).execute()
 

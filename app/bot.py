@@ -306,6 +306,9 @@ class PermanentVoiceMaster(AutoMessageManager, commands.Bot):
     async def save_poll_template(self, template):
         return await asyncio.to_thread(self.db.save_poll_template, template)
 
+    async def update_poll_template(self, guild_id, template_id, template):
+        await asyncio.to_thread(self.db.update_poll_template, guild_id, template_id, template)
+
     async def delete_poll_template(self, guild_id, template_id):
         await asyncio.to_thread(self.db.delete_poll_template, guild_id, template_id)
 
