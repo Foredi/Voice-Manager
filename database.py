@@ -271,6 +271,50 @@ class Database:
     def delete_poll_template(self, guild_id: int, template_id: str) -> None:
         self.client.table("poll_embed_templates").delete().eq("guild_id", guild_id).eq("id", template_id).execute()
 
+    # Giveaway tables are installed by warehouse_star_schema.sql.
+    def create_giveaway(self, giveaway: dict) -> None:
+        self.client.table("giveaways").insert(giveaway).execute()
+
+    def get_giveaway(self, giveaway_id: str) -> Optional[dict]:
+        response = self.client.table("giveaways").select("*").eq("id", giveaway_id).limit(1).execute()
+        rows = getattr(response, "data", None) or []
+        return rows[0] if rows else None
+
+    def list_active_giveaways(self) -> list[dict]:
+        return getattr(self.client.table("giveaways").select("*").eq("status", "active").execute(), "data", None) or []
+
+    def join_giveaway(self, giveaway_id: str, user_id: int, display_name: str) -> bool:
+        result = self.client.rpc("join_giveaway", {"p_giveaway_id": giveaway_id, "p_user_id": user_id,
+                                                   "p_display_name": display_name}).execute()
+        data = getattr(result, "data", False)
+        if isinstance(data, list):
+            data = data[0] if data else False
+        if isinstance(data, dict):
+            data = next(iter(data.values()), False)
+        return bool(data)
+
+    def list_giveaway_entrants(self, giveaway_id: str) -> list[dict]:
+        rows: list[dict] = []
+        offset = 0
+        while True:
+            batch = (self.client.table("giveaway_entries").select("user_id,display_name,created_at")
+                     .eq("giveaway_id", giveaway_id).order("created_at").range(offset, offset + 999).execute()).data or []
+            rows.extend(batch)
+            if len(batch) < 1000:
+                return rows
+            offset += 1000
+
+    def set_giveaway_message(self, giveaway_id: str, message_id: int) -> None:
+        self.client.table("giveaways").update({"message_id": message_id}).eq("id", giveaway_id).execute()
+
+    def set_giveaway_status(self, giveaway_id: str, status: str, winners: list[int], expected_status: str | None = None) -> bool:
+        query = self.client.table("giveaways").update({"status": status, "winners": winners,
+                                                         "ended_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()}).eq("id", giveaway_id)
+        if expected_status:
+            query = query.eq("status", expected_status)
+        result = query.execute()
+        return bool(getattr(result, "data", None))
+
     def get_voice_seconds_since(self, guild_id: int, user_id: int, since_iso: str) -> int:
         response = (
             self.client.table("fact_voice_session")

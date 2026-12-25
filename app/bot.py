@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -18,6 +19,9 @@ from app.features.polls.commands import PollGroup
 from app.features.chatbot.commands import create_chatbot_command
 from app.features.auto_message import AutoMessageGroup, AutoMessageManager
 from app.features.polls.ui import PollVoteView, poll_embed
+from app.features.giveaways.commands import GiveawayGroup
+from app.features.giveaways.ui import GiveawayView, giveaway_embed
+from app.features.embeds.commands import EmbedGroup
 
 class PermanentVoiceMaster(AutoMessageManager, commands.Bot):
     def __init__(self):
@@ -48,6 +52,93 @@ class PermanentVoiceMaster(AutoMessageManager, commands.Bot):
         self._poll_write_locks: dict[str, asyncio.Lock] = {}
         self._poll_persist_tasks: dict[asyncio.Task, str] = {}
         self._poll_message_locks: dict[str, asyncio.Lock] = {}
+        self._giveaway_expiry_task: Optional[asyncio.Task] = None
+        self._giveaway_views_registered: set[str] = set()
+
+    async def create_giveaway(self, giveaway):
+        await asyncio.to_thread(self.db.create_giveaway, giveaway)
+
+    async def get_giveaway(self, giveaway_id):
+        return await asyncio.to_thread(self.db.get_giveaway, giveaway_id)
+
+    async def list_giveaway_entrants(self, giveaway_id):
+        return await asyncio.to_thread(self.db.list_giveaway_entrants, giveaway_id)
+
+    async def join_giveaway(self, giveaway_id, user_id, display_name):
+        giveaway = await self.get_giveaway(giveaway_id)
+        if not giveaway or giveaway["status"] != "active" or datetime.fromisoformat(giveaway["ends_at"].replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+            return None
+        return await asyncio.to_thread(self.db.join_giveaway, giveaway_id, user_id, display_name)
+
+    async def set_giveaway_message(self, giveaway_id, message_id):
+        await asyncio.to_thread(self.db.set_giveaway_message, giveaway_id, message_id)
+
+    async def draw_giveaway_winners(self, giveaway_id, reroll=False):
+        giveaway = await self.get_giveaway(giveaway_id)
+        if not giveaway:
+            raise ValueError("Giveaway not found")
+        entrants = await self.list_giveaway_entrants(giveaway_id)
+        previous = set(giveaway.get("winners") or []) if reroll else set()
+        pool = [int(row["user_id"]) for row in entrants if int(row["user_id"]) not in previous]
+        winners = random.sample(pool, min(int(giveaway["winner_count"]), len(pool))) if pool else []
+        updated = await asyncio.to_thread(self.db.set_giveaway_status, giveaway_id, "ended", winners,
+                                          "ended" if reroll else "active")
+        if not updated:
+            return await self.get_giveaway(giveaway_id)
+        giveaway.update({"status": "ended", "winners": winners})
+        if not reroll:
+            await self.announce_giveaway_winners(giveaway)
+        return giveaway
+
+    async def close_giveaway(self, giveaway_id, cancelled=False):
+        giveaway = await self.get_giveaway(giveaway_id)
+        if not giveaway:
+            raise ValueError("Giveaway not found")
+        if cancelled:
+            await asyncio.to_thread(self.db.set_giveaway_status, giveaway_id, "cancelled", [], "active")
+            giveaway.update({"status": "cancelled", "winners": []})
+            return giveaway
+        return await self.draw_giveaway_winners(giveaway_id)
+
+    async def announce_giveaway_winners(self, giveaway, reroll=False):
+        channel = self.get_channel(int(giveaway["channel_id"]))
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(int(giveaway["channel_id"]))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return
+        winners = giveaway.get("winners", [])
+        prefix = "🔄 Reroll! Người thắng mới: " if reroll else "🎉 Xin chúc mừng "
+        await channel.send(prefix + (" ".join(f"<@{uid}>" for uid in winners) if winners else "không có ai") + f"! Bạn đã thắng **{giveaway['prize']}**.")
+
+    async def refresh_giveaway_message(self, giveaway):
+        if not giveaway.get("message_id"):
+            return
+        channel = self.get_channel(int(giveaway["channel_id"]))
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(int(giveaway["channel_id"]))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                return
+        try:
+            message = await channel.fetch_message(int(giveaway["message_id"]))
+            entrants = await self.list_giveaway_entrants(giveaway["id"])
+            await message.edit(embed=giveaway_embed(giveaway, entrants), view=GiveawayView(giveaway["id"], ended=True))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    async def _giveaway_expiry_loop(self):
+        while not self.is_closed():
+            try:
+                rows = await asyncio.to_thread(self.db.list_active_giveaways)
+                now = datetime.now(timezone.utc)
+                for row in rows:
+                    if datetime.fromisoformat(row["ends_at"].replace("Z", "+00:00")) <= now:
+                        giveaway = await self.draw_giveaway_winners(row["id"])
+                        await self.refresh_giveaway_message(giveaway)
+            except Exception as exc:
+                await report_error("giveaway expiry scan", exc)
+            await asyncio.sleep(15)
 
     async def create_poll_record(
         self, interaction, question, labels, emojis, single_choice, minutes,
@@ -393,12 +484,15 @@ class PermanentVoiceMaster(AutoMessageManager, commands.Bot):
         self.tree.add_command(VoiceMasterGroup())
         self.tree.add_command(RoomGroup())
         self.tree.add_command(PollGroup())
+        self.tree.add_command(GiveawayGroup())
+        self.tree.add_command(EmbedGroup())
         self.tree.add_command(AutoMessageGroup())
         self.add_command(create_chatbot_command())
         self.add_view(RoomControlView())
         synced = await self.tree.sync()
         self._voice_heartbeat_task = asyncio.create_task(self._voice_heartbeat_loop())
         self._poll_expiry_task = asyncio.create_task(self._poll_expiry_loop())
+        self._giveaway_expiry_task = asyncio.create_task(self._giveaway_expiry_loop())
         log.info("Synced %s application commands", len(synced))
         log.info("Connected to Supabase database")
 
@@ -406,6 +500,15 @@ class PermanentVoiceMaster(AutoMessageManager, commands.Bot):
         log.info("Logged in as %s (%s)", self.user, self.user.id if self.user else "unknown")
         await asyncio.gather(*(self._load_guild_cache(guild.id) for guild in self.guilds))
         await self.restore_auto_messages()
+        try:
+            giveaways = await asyncio.to_thread(self.db.list_active_giveaways)
+            for giveaway in giveaways:
+                gid = str(giveaway["id"])
+                if giveaway.get("message_id") and gid not in self._giveaway_views_registered:
+                    self.add_view(GiveawayView(gid), message_id=int(giveaway["message_id"]))
+                    self._giveaway_views_registered.add(gid)
+        except Exception as exc:
+            await report_error("restore giveaway views", exc)
         try:
             active_polls = await asyncio.to_thread(self.db.list_active_polls)
             for poll_row in active_polls:

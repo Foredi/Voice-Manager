@@ -104,6 +104,64 @@ create table if not exists public.poll_votes (
 );
 create index if not exists idx_poll_votes_option on public.poll_votes(poll_id, option_id);
 
+-- Persistent giveaways and entries.
+create table if not exists public.giveaways (
+    id uuid primary key,
+    guild_id bigint not null,
+    channel_id bigint not null,
+    message_id bigint,
+    creator_id bigint not null,
+    prize text not null,
+    winner_count integer not null check (winner_count between 1 and 20),
+    ends_at timestamptz not null,
+    status text not null default 'active' check (status in ('active', 'ended', 'cancelled')),
+    winners bigint[] not null default '{}',
+    created_at timestamptz not null default now(),
+    ended_at timestamptz
+);
+alter table public.giveaways add column if not exists embed_title text;
+alter table public.giveaways add column if not exists description text;
+alter table public.giveaways add column if not exists embed_color integer not null default 14198783;
+alter table public.giveaways add column if not exists thumbnail_url text;
+alter table public.giveaways add column if not exists image_url text;
+alter table public.giveaways add column if not exists author_name text;
+alter table public.giveaways add column if not exists author_icon_url text;
+alter table public.giveaways add column if not exists footer_text text;
+alter table public.giveaways add column if not exists footer_icon_url text;
+create index if not exists idx_giveaways_active_expiry on public.giveaways(ends_at) where status = 'active';
+create table if not exists public.giveaway_entries (
+    giveaway_id uuid not null references public.giveaways(id) on delete cascade,
+    user_id bigint not null,
+    display_name text not null,
+    created_at timestamptz not null default now(),
+    primary key(giveaway_id, user_id)
+);
+create index if not exists idx_giveaway_entries_order on public.giveaway_entries(giveaway_id, created_at);
+
+create or replace function public.join_giveaway(p_giveaway_id uuid, p_user_id bigint, p_display_name text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    giveaway_row public.giveaways%rowtype;
+    inserted_count integer;
+begin
+    select * into giveaway_row from public.giveaways where id = p_giveaway_id for update;
+    if not found or giveaway_row.status <> 'active' or giveaway_row.ends_at <= now() then
+        return false;
+    end if;
+    insert into public.giveaway_entries(giveaway_id, user_id, display_name)
+    values (p_giveaway_id, p_user_id, p_display_name)
+    on conflict (giveaway_id, user_id) do nothing;
+    get diagnostics inserted_count = row_count;
+    return inserted_count > 0;
+end;
+$$;
+revoke all on function public.join_giveaway(uuid, bigint, text) from public;
+grant execute on function public.join_giveaway(uuid, bigint, text) to service_role;
+
 -- A vote replacement is one transaction and validates poll state and option ownership.
 create or replace function public.cast_poll_vote(
     p_poll_id uuid,
